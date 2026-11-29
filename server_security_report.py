@@ -57,11 +57,14 @@ def clean(value: object, limit: int = 140) -> str:
 
 
 def safe_ip(value: str) -> str:
-    value = value.strip("[],: ")
-    try:
-        return str(ipaddress.ip_address(value))
-    except ValueError:
-        return "unknown"
+    value = value.strip()
+    # Preserve valid leading/trailing IPv6 colons before stripping log punctuation.
+    for candidate in (value, value.strip("[], "), value.strip("[],: ")):
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            continue
+    return "unknown"
 
 
 def abbreviated_url_path(path: str) -> str:
@@ -630,7 +633,7 @@ def parse_ssh_whois(data: str) -> tuple[str, str, str, str]:
         return next((values[k] for k in keys if k in values), "-")
     return (
         first("domainname", "domain"),
-        first("orgname", "organizationname", "org-name".replace("-", ""), "organization", "owner", "custname"),
+        first("orgname", "organizationname", "organization", "owner", "custname"),
         first("city"),
         first("country", "countrycode"),
     )
