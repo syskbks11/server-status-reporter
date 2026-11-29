@@ -66,6 +66,21 @@ The password is never passed as a shell argument. `install.sh` does not copy any
 
 ## Reporting
 
+### SSH authentication breakdown
+
+Daily reports include separate successful-authentication and failed-log-entry tables, grouped by account name and source IP and sorted by descending count. Unknown account names or addresses remain unknown; multiple failure log entries can describe a single authentication attempt. The HTML email and plain-text report contain the same counts.
+
+To enable best-effort IP registration enrichment on Ubuntu/Debian:
+
+```bash
+sudo apt install whois
+```
+
+The report includes available domain/hostname, organization, registration city and country. The domain column can use reverse DNS (PTR) if WHOIS has no domain field. Registration details and PTR names are not verified physical client locations or proof of ownership. Missing fields are shown as `-`. Only globally routable unicast addresses are queried; private, loopback, documentation and unknown addresses are not sent to lookup services. Public IPs are disclosed to the relevant WHOIS and DNS services; account names and log contents are not submitted.
+
+Daily lookups are bounded to 40 distinct public IPs and a best-effort 45-second lookup budget; repeated addresses are looked up only once within a report. Each table lists up to 200 user/IP groups and explicitly reports omitted groups and counts. Missing packages, lookup failures or exhausted budgets do not change incident severity. Emergency alert reports include counts but skip external lookups to avoid delaying notification.
+
+
 Daily checks run at 07:00 local time and alert checks every 15 minutes by default. The systemd timer schedules are in `systemd/`; use local systemd drop-ins if a host needs a different schedule. Daily messages show `OK`, `REVIEW` or `URGENT` and approximate 24-hour previous-period comparisons when available.
 
 **Emergency notifications are incident-based rather than every-check messages.** Normal SSH authentication failures and suspicious HTTP scans appear in the daily report, but do not trigger emergency mail by default. The default emergency policy includes untrusted-source root SSH logins, a sharp SSH failure surge, required container stopped/missing/unhealthy, required systemd services inactive, Docker daemon failure, unapproved public Docker ports and critical disk usage. High-severity custom Docker log rules are opt-in through the rule definition. HTTP alerts are separately opt-in. All notification categories can be changed in the interactive setup.
