@@ -42,6 +42,72 @@ class SecurityReportTests(unittest.TestCase):
         self.assertEqual(report.level, 'HIGH')
         self.assertEqual(report.metrics['SSH successful authentications'], '1')
 
+    def test_ssh_authentication_groups_and_rendering(self):
+        now = dt.datetime(2026, 11, 19, tzinfo=dt.timezone.utc)
+        report = monitor.Report('test', now - dt.timedelta(hours=24), now, 'daily')
+        output = '\n'.join([
+            'Accepted publickey for alice from 192.0.2.4 port 5000',
+            'Accepted publickey for alice from 192.0.2.4 port 5001',
+            'Accepted password for bob from 192.0.2.4 port 5002',
+            'Failed password for invalid user guest from 203.0.113.4 port 5003',
+            'Invalid user guest from 203.0.113.4 port 5003',
+            'pam_unix(sshd:auth): authentication failure; rhost=203.0.113.4 user=guest',
+            'maximum authentication attempts exceeded',
+        ])
+        with patch.object(monitor, 'journal_logs', return_value=output), \
+             patch.object(monitor, 'lookup_ssh_whois') as lookup:
+            monitor.analyze_ssh(report.start, report.end, report, {})
+        lookup.assert_not_called()
+        success_rows = report.ssh_auth_tables[0][1]
+        failure_rows = report.ssh_auth_tables[1][1]
+        self.assertEqual([row[:3] for row in success_rows],
+                         [('alice', '192.0.2.4', '2'), ('bob', '192.0.2.4', '1')])
+        self.assertEqual([row[:3] for row in failure_rows],
+                         [('guest', '203.0.113.4', '3'), ('unknown', 'unknown', '1')])
+        self.assertEqual(report.metrics['SSH successful authentications'], '3')
+        self.assertEqual(report.metrics['SSH authentication failures (log entries)'], '4')
+        self.assertIn('alice | 192.0.2.4 | 2', report.plaintext())
+        self.assertIn('Domain / PTR', report.htmltext())
+        self.assertIn('alice', report.htmltext())
+
+    def test_whois_registration_fields(self):
+        self.assertEqual(monitor.parse_ssh_whois(
+            'OrgName: Example Network\nCity: Example City\nCountry: ZZ\n'
+            'Domain Name: example.invalid\nOrgEmail: omit@example.invalid\n'),
+            ('example.invalid', 'Example Network', 'Example City', 'ZZ'))
+        self.assertEqual(monitor.parse_ssh_whois(
+            '[Organization] Example University\n[Country] ZZ\n'),
+            ('-', 'Example University', '-', 'ZZ'))
+        self.assertEqual(monitor.parse_ssh_whois('No match found'), ('-', '-', '-', '-'))
+
+    def test_ssh_whois_skips_nonpublic_ips(self):
+        with patch.object(monitor, 'command') as command:
+            for address in ('unknown', '127.0.0.1', '::1', '192.0.2.1', '10.0.0.1', 'ff02::1'):
+                self.assertEqual(monitor.lookup_ssh_whois(address, float('inf')),
+                                 ('-', '-', '-', '-'))
+        command.assert_not_called()
+        self.assertEqual(monitor.safe_ip('::1'), '::1')
+        self.assertEqual(monitor.safe_ip('2001:db8::'), '2001:db8::')
+
+    def test_ssh_lookup_reuses_public_ip_and_skips_alert(self):
+        now = dt.datetime(2026, 11, 19, tzinfo=dt.timezone.utc)
+        import collections
+        # Mock classification to keep the offline fixture in documentation space.
+        successes = collections.Counter({('alice', '192.0.2.4'): 2})
+        failures = collections.Counter({('bob', '192.0.2.4'): 3})
+        ip = unittest.mock.Mock(is_global=True, is_multicast=False,
+                                is_reserved=False, is_unspecified=False)
+        for mode in ('daily', 'alert'):
+            report = monitor.Report('test', now, now, mode)
+            with patch.object(monitor.ipaddress, 'ip_address', return_value=ip), \
+                 patch.object(monitor, 'lookup_ssh_whois',
+                              return_value=('example.invalid', 'Example', 'City', 'ZZ')) as lookup:
+                monitor.add_ssh_auth_tables(report, successes, failures)
+            self.assertEqual(lookup.call_count, int(mode == 'daily'))
+            if mode == 'daily':
+                self.assertEqual(report.ssh_auth_tables[1][1][0][3:],
+                                 ('example.invalid', 'Example', 'City', 'ZZ'))
+
     def test_html_escaping(self):
         now = dt.datetime(2026, 11, 19, tzinfo=dt.timezone.utc)
         report = monitor.Report('test', now - dt.timedelta(hours=1), now, 'daily')
