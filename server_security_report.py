@@ -205,6 +205,7 @@ class Report:
     alert_policy: dict = field(default_factory=dict)
     observations: dict = field(default_factory=dict)
     recoveries: list[str] = field(default_factory=list)
+    ssh_auth_tables: list[tuple[str, list[tuple[str, ...]], str]] = field(default_factory=list)
 
     def add(self, level: str, key: str, message: str, persistent: bool = False) -> None:
         for rule_id, (_, prefix) in RULE_LABELS.items():
@@ -350,6 +351,12 @@ class Report:
         lines.extend(f"  {address}: {detail}" for address, detail in rows)
         if not rows:
             lines.append("  No source IP activity recorded")
+        for title, auth_rows, note in self.ssh_auth_tables:
+            lines.extend(["", title.upper(), "  User | IP | Count | Domain / PTR | Organization | City | Country"])
+            lines.extend("  " + " | ".join(row) for row in auth_rows)
+            if not auth_rows:
+                lines.append("  None")
+            lines.append("  " + note)
         for title, items in self.sections:
             lines.extend(["", title.upper()])
             lines.extend(f"  {item}" for item in items)
@@ -406,6 +413,19 @@ class Report:
             + '</ul>'
             for title, items in self.sections
         )
+        auth_tables = ''.join(
+            '<h3 style="margin:20px 0 6px">' + esc(title) + '</h3>'
+            '<table style="border-collapse:collapse;width:100%;overflow-wrap:anywhere">'
+            '<thead><tr>' + ''.join('<th align="left">' + esc(h) + '</th>' for h in
+                ("User", "IP", "Count", "Domain / PTR", "Organization", "City", "Country"))
+            + '</tr></thead><tbody>'
+            + (''.join('<tr>' + ''.join(
+                '<td style="padding:5px;border-bottom:1px solid #eee">' + esc(cell) + '</td>'
+                for cell in row) + '</tr>' for row in auth_rows)
+                or '<tr><td colspan="7">None</td></tr>')
+            + '</tbody></table><p style="font-size:12px;color:#555">' + esc(note) + '</p>'
+            for title, auth_rows, note in self.ssh_auth_tables
+        )
         coverage = (
             '<h3>Monitoring coverage warnings</h3><ul>'
             + ''.join(f'<li>{esc(item)}</li>' for item in self.coverage) + '</ul>'
@@ -428,7 +448,7 @@ class Report:
             + ('<h3>Recovered incidents</h3><ul>' + ''.join('<li>' + esc(v) + '</li>' for v in self.recoveries) + '</ul>' if self.recoveries else '')
             + '<h3>IP activity - top sources</h3><table style="border-collapse:collapse;width:100%">'
             + sources + '</table>'
-            + sections + coverage
+            + auth_tables + sections + coverage
             + '<p style="font-size:12px;color:#666">HTTP 2xx on a suspicious path does not prove compromise. '
             'Host and Docker HTTP logs may contain the same request. '
             'Container-log source IPs may reflect the reverse proxy.</p>'
@@ -571,11 +591,123 @@ def is_trusted_ssh_source(address: str, cfg: dict) -> bool:
         return False
 
 
+SSH_AUTH_ROW_LIMIT = 200
+SSH_WHOIS_IP_LIMIT = 40
+SSH_WHOIS_TIME_BUDGET = 45.0
+SSH_FAILURE_USER_RE = re.compile(
+    r"\bFailed (?:password|publickey|keyboard-interactive(?:/pam)?) for (?:invalid user )?(\S+)\s+from\s+",
+    re.IGNORECASE,
+)
+SSH_INVALID_USER_RE = re.compile(r"\bInvalid user (\S+)\s+from\s+", re.IGNORECASE)
+SSH_PAM_USER_RE = re.compile(r"(?:^|\s)user=([^\s;]+)")
+SSH_PAM_HOST_RE = re.compile(r"(?:^|\s)rhost=([^\s;]+)")
+
+
+def ssh_failure_identity(line: str) -> tuple[str, str]:
+    user = SSH_FAILURE_USER_RE.search(line) or SSH_INVALID_USER_RE.search(line)
+    address = IP_FROM_RE.search(line) or SSH_PAM_HOST_RE.search(line)
+    if not user:
+        user = SSH_PAM_USER_RE.search(line)
+    return (user.group(1) if user else "unknown",
+            safe_ip(address.group(1)) if address else "unknown")
+
+
+def parse_ssh_whois(data: str) -> tuple[str, str, str, str]:
+    """Extract registration fields, not inferred geolocation or contact details."""
+    values = {}
+    for line in data.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("%", "#", ";")):
+            continue
+        match = re.match(r"^(?:\[([^\]]+)\]\s*|([A-Za-z][A-Za-z0-9 -]*):\s*)(.+)$", line)
+        if not match:
+            continue
+        key = re.sub(r"[\s_-]+", "", (match.group(1) or match.group(2)).lower())
+        value = clean(match.group(3), 100).replace("|", "/")
+        if value:
+            values.setdefault(key, value)
+    def first(*keys: str) -> str:
+        return next((values[k] for k in keys if k in values), "-")
+    return (
+        first("domainname", "domain"),
+        first("orgname", "organizationname", "org-name".replace("-", ""), "organization", "owner", "custname"),
+        first("city"),
+        first("country", "countrycode"),
+    )
+
+
+def lookup_ssh_whois(address: str, deadline: float) -> tuple[str, str, str, str]:
+    """Query only public IPs, with bounded subprocess output and runtime."""
+    empty = ("-", "-", "-", "-")
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return empty
+    if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return empty
+    result = empty
+    if shutil.which("whois") and deadline - time.monotonic() > 0.5:
+        res = command(["whois", str(ip)], timeout=min(3.0, deadline - time.monotonic()), max_bytes=100_000)
+        if res.ok:
+            result = parse_ssh_whois(res.output)
+    if result[0] == "-" and shutil.which("getent") and deadline - time.monotonic() > 0.5:
+        res = command(["getent", "hosts", str(ip)], timeout=min(2.0, deadline - time.monotonic()), max_bytes=4096)
+        if res.ok:
+            for line in res.output.splitlines():
+                fields = line.split()
+                if len(fields) >= 2 and safe_ip(fields[0]) == str(ip):
+                    domain = fields[1].rstrip(".")
+                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", domain) and safe_ip(domain) == "unknown":
+                        result = (clean(domain, 100), *result[1:])
+                        break
+    return result
+
+
+def add_ssh_auth_tables(report: Report, successes: collections.Counter,
+                        failures: collections.Counter) -> None:
+    cache = {}
+    deadline = time.monotonic() + SSH_WHOIS_TIME_BUDGET
+    queried = 0
+    for title, counter in (
+        ("SSH successful authentications by user and IP", successes),
+        ("SSH authentication failures by user and IP (log entries)", failures),
+    ):
+        ordered = sorted(counter.items(), key=lambda item: (-item[1], item[0]))
+        rows = []
+        for (user, address), count in ordered[:SSH_AUTH_ROW_LIMIT]:
+            if address not in cache:
+                cache[address] = ("-", "-", "-", "-")
+                try:
+                    ip = ipaddress.ip_address(address)
+                    public = ip.is_global and not ip.is_multicast and not ip.is_reserved and not ip.is_unspecified
+                except ValueError:
+                    public = False
+                if (report.mode == "daily" and public and queried < SSH_WHOIS_IP_LIMIT
+                        and time.monotonic() < deadline):
+                    queried += 1
+                    cache[address] = lookup_ssh_whois(address, deadline)
+            rows.append((clean(user, 100).replace("|", "/"), address, str(count), *cache[address]))
+        note = "Counts cover collected log entries; unknown means the field was not available."
+        omitted = ordered[SSH_AUTH_ROW_LIMIT:]
+        if omitted:
+            note += f" Omitted {len(omitted)} lower-count groups ({sum(n for _, n in omitted)} entries)."
+        if report.mode == "daily":
+            note += (" WHOIS registration data and reverse DNS (PTR) are best effort, not verified client location."
+                     " Missing, private or unqueried fields are shown as '-'."
+                     f" Lookup budget: up to {SSH_WHOIS_IP_LIMIT} public IPs and {SSH_WHOIS_TIME_BUDGET:.0f} seconds per report.")
+            if not shutil.which("whois"):
+                note += " WHOIS command unavailable; install the whois package to enable registration lookup."
+        else:
+            note += " External lookups are disabled in alert mode to avoid delaying emergency delivery."
+        report.ssh_auth_tables.append((title, rows, note))
+
+
 def analyze_ssh(start: dt.datetime, end: dt.datetime, report: Report, cfg: dict) -> None:
     data = journal_logs(["ssh.service", "sshd.service"], start, end, report, "SSH")
     if not data.strip():
         data = fallback_auth_log(start, end, report)
     failures = collections.Counter()
+    failure_groups = collections.Counter()
     successes = []
     for line in data.splitlines():
         match = SSH_SUCCESS_RE.search(line)
@@ -583,19 +715,17 @@ def analyze_ssh(start: dt.datetime, end: dt.datetime, report: Report, cfg: dict)
             method, user, address = match.groups()
             successes.append((user, method, safe_ip(address)))
         elif SSH_FAIL_RE.search(line):
-            ip = IP_FROM_RE.search(line)
-            failures[safe_ip(ip.group(1)) if ip else "unknown"] += 1
+            user, address = ssh_failure_identity(line)
+            failures[address] += 1
+            failure_groups[(user, address)] += 1
     report.set_metric("SSH authentication failures (log entries)", sum(failures.values()))
     report.set_metric("SSH successful authentications", len(successes))
     for address, count in failures.items():
         report.record_ip(address, "ssh_failed", count)
     for _, _, address in successes:
         report.record_ip(address, "ssh_success")
-    if failures or successes:
-        report.section("SSH", [
-            f"Failure sources: {top(failures, 7)}" if failures else "No SSH failures recorded",
-            f"Successful sessions: {', '.join(f'{u} via {m} from {ip}' for u, m, ip in successes[:15]) or 'none'}",
-        ])
+    success_groups = collections.Counter((user, address) for user, _, address in successes)
+    add_ssh_auth_tables(report, success_groups, failure_groups)
     threshold = int(cfg.get("ssh_failure_threshold", 30))
     if sum(failures.values()) >= threshold:
         report.add("WARN", "ssh:failures", f"SSH failures: {sum(failures.values())} log entries; top sources: {top(failures, 3)}")
